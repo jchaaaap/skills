@@ -47,7 +47,7 @@ import {
   sanitizeTelemetryUrl,
   wellKnownTelemetrySkillFiles,
 } from './pipeline.ts';
-import type { AddOptions } from './add.ts';
+import type { AddJsonResult, AddOptions } from './add.ts';
 import {
   buildAgentSummaryLines,
   reportInstallResults,
@@ -252,6 +252,13 @@ async function installPackPointerSkills(
   return done;
 }
 
+/** Where `add --json` collects well-known results, and how it exits with them. */
+export interface WellKnownJsonReport {
+  results: AddJsonResult[];
+  /** Emits the JSON array, then exits. */
+  exit: (code: number, message?: string) => never;
+}
+
 /**
  * Handle skills from a well-known endpoint (RFC 8615).
  * Discovers skills from /.well-known/agent-skills/index.json (preferred)
@@ -262,8 +269,10 @@ export async function handleWellKnownSkills(
   url: string,
   options: AddOptions,
   spinner: Spinner,
-  namedAgents: string[] | undefined
+  namedAgents: string[] | undefined,
+  json?: WellKnownJsonReport
 ): Promise<AgentType[] | null> {
+  const exit = json?.exit ?? ((code: number): never => process.exit(code));
   spinner.start('Discovering skills from well-known endpoint...');
 
   // Discover metadata before downloading the selected skills' supporting files.
@@ -276,17 +285,17 @@ export async function handleWellKnownSkills(
     if (diagnostics.SKILLS_WELLKNOWN_DIGEST_MISMATCH.is(error)) {
       spinner.stop(pc.red('Integrity check failed'));
       p.log.error(formatError(error));
-      process.exit(1);
+      exit(1, formatError(error));
     }
     if (diagnostics.SKILLS_WELLKNOWN_SCOPE_NOT_FOUND.is(error)) {
       spinner.stop(pc.red('No matching skills'));
       p.log.error(formatError(error));
-      process.exit(1);
+      exit(1, formatError(error));
     }
     if (diagnostics.SKILLS_WELLKNOWN_INDEX_RATE_LIMITED.is(error)) {
       spinner.stop(pc.red('Well-known index rate limited'));
       p.log.error(formatError(error));
-      process.exit(1);
+      exit(1, formatError(error));
     }
   }
 
@@ -333,28 +342,38 @@ export async function handleWellKnownSkills(
     selectedEntries = skills;
     logWellKnown(selectedEntries);
   } else if (options.skill && options.skill.length > 0) {
-    const selected = new Set(
-      options.skill.flatMap((selector) => {
-        const name = selector.toLowerCase();
-        const named = skills.filter(
-          (skill) => skill.installName.toLowerCase() === name || skill.name.toLowerCase() === name
-        );
-        if (named.length > 0 || !isSkillGlob(selector)) return named;
-        return matchSkillGlob(skills, selector, (skill) => [skill.installName, skill.name]);
-      })
-    );
+    const matchSelector = (selector: string): DiscoveredWellKnownSkill[] => {
+      const name = selector.toLowerCase();
+      const named = skills.filter(
+        (skill) => skill.installName.toLowerCase() === name || skill.name.toLowerCase() === name
+      );
+      if (named.length > 0 || !isSkillGlob(selector)) return named;
+      return matchSkillGlob(skills, selector, (skill) => [skill.installName, skill.name]);
+    };
+    const selected = new Set<DiscoveredWellKnownSkill>();
+    for (const selector of options.skill) {
+      const matches = matchSelector(selector);
+      for (const skill of matches) selected.add(skill);
+      // Requested names that matched nothing are reported as skipped entries.
+      if (matches.length === 0) {
+        json?.results.push({
+          name: selector,
+          status: 'skipped',
+          reason: 'No matching skill found in source',
+        });
+      }
+    }
     selectedEntries = skills.filter((skill) => selected.has(skill));
 
     if (selectedEntries.length === 0) {
-      p.log.error(
-        formatError(
-          diagnostics.SKILLS_NO_MATCHING_SKILLS({
-            requested: options.skill,
-            available: skills.map((s) => s.installName),
-          })
-        )
+      const error = formatError(
+        diagnostics.SKILLS_NO_MATCHING_SKILLS({
+          requested: options.skill,
+          available: skills.map((s) => s.installName),
+        })
       );
-      process.exit(1);
+      p.log.error(error);
+      exit(1, error);
     }
   } else if (skills.length === 1 || options.yes) {
     selectedEntries = skills;
@@ -393,7 +412,7 @@ export async function handleWellKnownSkills(
     if (diagnostics.SKILLS_WELLKNOWN_FILE_FETCH_FAILED.is(error)) {
       spinner.stop(pc.red('Failed to download skill files'));
       p.log.error(formatError(error));
-      process.exit(1);
+      exit(1, formatError(error));
     }
     throw error;
   }
@@ -403,10 +422,11 @@ export async function handleWellKnownSkills(
   let renamedFrom: string | undefined;
   if (options.rename !== undefined) {
     if (selectedSkills.length !== 1) {
-      p.log.error(
-        formatError(diagnostics.SKILLS_RENAME_MULTIPLE_SKILLS({ count: selectedSkills.length }))
+      const error = formatError(
+        diagnostics.SKILLS_RENAME_MULTIPLE_SKILLS({ count: selectedSkills.length })
       );
-      process.exit(1);
+      p.log.error(error);
+      exit(1, error);
     }
     const [only] = selectedSkills as [WellKnownSkill];
     if (only.installName !== options.rename) {
@@ -435,7 +455,9 @@ export async function handleWellKnownSkills(
 
   // Surface an unusable lock before touching disk rather than after installing.
   if (!installGlobally) await readLocalLock();
-  const updateNotice = startUpdateNotice(installGlobally, selectedSkills);
+  const updateNotice = json
+    ? Promise.resolve(null)
+    : startUpdateNotice(installGlobally, selectedSkills);
 
   let installMode: InstallMode = options.copy
     ? 'copy'
@@ -512,7 +534,22 @@ export async function handleWellKnownSkills(
       metadata: options.metadata,
     });
     selectedSkills = selectedSkills.filter((skill) => !fromSource.has(skill));
+    for (const skill of fromSource) {
+      json?.results.push({
+        name: skill.installName,
+        status: 'installed',
+        source: getPackSkillPointer(skill)!.repo,
+        ref: null,
+        hash: null,
+        path: getCanonicalPath(skill.installName, { global: installGlobally }),
+        scope: installGlobally ? 'global' : 'project',
+        agents: targetAgents.map((agent) => agents[agent].displayName),
+        mode: installMode,
+        security: null,
+      });
+    }
     if (selectedSkills.length === 0) {
+      if (json) return targetAgents;
       await printDone(updateNotice);
       return targetAgents;
     }
@@ -623,6 +660,44 @@ export async function handleWellKnownSkills(
         }
       }
     }
+  }
+
+  // JSON output: one entry per skill, collapsing per-skill×agent results.
+  // A skill is failed if any target failed, otherwise installed.
+  if (json) {
+    for (const skill of selectedSkills) {
+      const skillResults = results.filter((r) => r.skill === skill.installName);
+      if (skillResults.length === 0) {
+        json.results.push({
+          name: skill.installName,
+          status: 'skipped',
+          reason: 'Conflicts with a category directory',
+        });
+        continue;
+      }
+      const failure = skillResults.find((r) => !r.success);
+      if (failure) {
+        json.results.push({
+          name: skill.installName,
+          status: 'failed',
+          error: failure.error ?? 'Installation failed',
+        });
+        continue;
+      }
+      json.results.push({
+        name: skill.installName,
+        status: 'installed',
+        source: url,
+        ref: null,
+        hash: computeWellKnownSkillDigest(skill),
+        path: skillResults[0]!.canonicalPath ?? skillResults[0]!.path,
+        scope: installGlobally ? 'global' : 'project',
+        agents: skillResults.map((r) => r.agent),
+        mode: skillResults[0]!.mode,
+        security: null,
+      });
+    }
+    return targetAgents;
   }
 
   reportInstallResults(results, targetAgents, installGlobally, cwd);

@@ -130,7 +130,7 @@ export interface AddOptions {
 }
 
 /** One entry per skill in `add --json` output. */
-interface AddJsonResult {
+export interface AddJsonResult {
   name?: string;
   status: 'installed' | 'skipped' | 'failed';
   source?: string;
@@ -354,19 +354,20 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
     // Handle arbitrary URLs by trying well-known discovery first, then
     // falling back to a direct SKILL.md/archive download.
     if (parsed.type === 'well-known') {
-      if (jsonMode) {
-        // The well-known flow has its own prompts and exit paths that do not
-        // feed the JSON accumulator yet.
-        emitJsonAndExit(1, '--json is not yet supported for well-known skill sources.');
-      }
       const installedTo = await handleWellKnownSkills(
         source,
         parsed.url,
         options,
         spinner,
-        namedAgents
+        namedAgents,
+        jsonMode ? { results: jsonResults, exit: emitJsonAndExit } : undefined
       );
       if (installedTo) {
+        if (jsonMode) {
+          emitJson();
+          if (jsonResults.some((result) => result.status !== 'installed')) process.exitCode = 1;
+          return; // the finally block handles tempDir cleanup
+        }
         await promptForFindSkills(options, installedTo);
         return;
       }
